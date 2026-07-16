@@ -1,0 +1,12 @@
+{
+  "CRMDEV6": {
+    "DisplayName": "Development",
+    "ServerUrl": "https://crmtest3.meditel.int/CRMDEV6",
+    "OrganizationName": "CRMDEV6"
+  },
+  "CRM-DEV7": {
+    "DisplayName": "TEST",
+    "ServerUrl": "https://crmtest3.meditel.int/CRM-DEV7",
+    "OrganizationName": "CRM-DEV7"
+  }
+}

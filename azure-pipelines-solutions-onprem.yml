@@ -1,0 +1,216 @@
+# ================================================================================
+# Pipeline Solutions — VERSION ON-PREMISES
+# Le client saisit le nom de la solution et choisit source/cible au lancement
+# ("Run pipeline"). Différences vs cloud : auth AD/IFD, pas d'App Registration,
+# pas de Service Connection "powerplatform-spn".
+# ================================================================================
+
+# --------------------------------------------------------------------------
+# FEATURE 2 : declenchement automatique par TAG (plus de renommage de solution)
+# --------------------------------------------------------------------------
+# On desactive le declenchement sur push de branche (branches.exclude: '*')
+# et on active UNIQUEMENT le declenchement sur tag Git. Un "Run pipeline"
+# manuel reste toujours possible en parallele (les triggers n'affectent pas
+# le bouton "Run pipeline").
+#
+# Tags reconnus comme declencheurs :
+#   ReadyToDeploy   -> mise en prod standard (CRMDEV6 -> CRM-DEV7, Managed)
+#   Hotfix          -> meme flux, trace differemment (voir Etape 0ter)
+#   Release         -> alias de ReadyToDeploy pour les process qui taguent
+#                      une release plutot qu'un etat "pret a deployer"
+#
+# Le nom de la solution Dynamics CRM (uniquename) ne doit JAMAIS changer.
+# C'est pour ca que solutionName a maintenant un defaut ('DemoOMA') au lieu
+# d'etre vide : un declenchement par tag ne passe pas par l'ecran "Run
+# pipeline", donc il ne peut fournir aucun parametre - seuls les defauts
+# s'appliquent. Renommer la solution (DemoOMA_a_livrer, DemoOMA_hotfix...)
+# n'est donc plus necessaire ni supporte.
+trigger:
+  branches:
+    exclude:
+      - '*'
+  tags:
+    include:
+      - ReadyToDeploy
+      - Hotfix
+      - Release
+
+parameters:
+  - name: solutionName
+    displayName: 'Nom de la solution (uniquename exact, ex: MonAddonCRM)'
+    type: string
+    default: 'DemoOMA'
+
+  - name: sourceEnvironment
+    displayName: 'Environnement source'
+    type: string
+    default: 'CRMDEV6'
+    values:
+      - CRMDEV6
+      - CRM-DEV7
+
+  - name: targetEnvironment
+    displayName: 'Environnement cible'
+    type: string
+    default: 'CRM-DEV7'
+    values:
+      - CRMDEV6
+      - CRM-DEV7
+
+  - name: solutionType
+    displayName: 'Type de solution exportée'
+    type: string
+    default: 'Managed'
+    values:
+      - Managed
+      - Unmanaged
+
+  - name: enableSmartRollback
+    displayName: 'FEATURE 1 - Activer le rollback intelligent par composant'
+    type: boolean
+    default: true
+
+  - name: rollbackCheckWorkflows
+    displayName: 'FEATURE 1 - Workflows a valider apres deploiement (separes par des virgules)'
+    type: string
+    default: ''
+
+  - name: rollbackCheckPluginAssemblies
+    displayName: 'FEATURE 1 - Plugin assemblies a valider apres deploiement (separes par des virgules)'
+    type: string
+    default: ''
+
+pool:
+  name: 'DemoOMA'   # cet agent DOIT être sur le même réseau/domaine
+
+variables:
+  - group: OnPremVars   # domain, authMode, serviceAccountUser, serviceAccountPassword (secret)
+
+steps:
+
+- checkout: self
+  displayName: 'Étape 0 : Récupération du repo'
+
+- task: PowerShell@2
+  displayName: 'Étape 0bis : Vérification des paramètres saisis'
+  inputs:
+    targetType: 'inline'
+    script: |
+      if ([string]::IsNullOrWhiteSpace("${{ parameters.solutionName }}")) {
+          Write-Error "Le nom de la solution est obligatoire. Relancez 'Run pipeline' et remplissez 'solutionName'."
+          exit 1
+      }
+      if ("${{ parameters.sourceEnvironment }}" -eq "${{ parameters.targetEnvironment }}") {
+          Write-Error "L'environnement source et l'environnement cible doivent être différents."
+          exit 1
+      }
+      Write-Host "Solution      : ${{ parameters.solutionName }}"
+      Write-Host "Source        : ${{ parameters.sourceEnvironment }}"
+      Write-Host "Cible         : ${{ parameters.targetEnvironment }}"
+      Write-Host "Type solution : ${{ parameters.solutionType }}"
+
+- task: PowerShell@2
+  displayName: 'Étape 0ter : Détection du déclencheur (tag) - FEATURE 2'
+  inputs:
+    targetType: 'inline'
+    script: |
+      $branch = "$(Build.SourceBranch)"
+      if ($branch -like "refs/tags/*") {
+          $tagName = $branch -replace "refs/tags/", ""
+          Write-Host "Déclenchement automatique par tag : $tagName" -ForegroundColor Cyan
+          Write-Host "##vso[build.addbuildtag]triggered-by-$tagName"
+          Write-Host "##vso[task.setvariable variable=deployTrigger]$tagName"
+      } else {
+          Write-Host "Déclenchement manuel (Run pipeline)." -ForegroundColor Cyan
+          Write-Host "##vso[task.setvariable variable=deployTrigger]Manual"
+      }
+      # Le nom de la solution (uniquename Dynamics CRM) n'est JAMAIS derive
+      # du tag : il reste celui du parametre 'solutionName' (defaut: DemoOMA).
+
+# --------------------------------------------------------
+# Pas de "PowerPlatformToolInstaller" ici — pac n'est pas utilisé
+# --------------------------------------------------------
+- task: PowerShell@2
+  displayName: 'Étape 1 : Installation du module de connexion on-premises'
+  inputs:
+    targetType: 'inline'
+    script: |
+      if (-not (Get-Module -ListAvailable -Name Microsoft.Xrm.Data.PowerShell)) {
+          Install-Module -Name Microsoft.Xrm.Data.PowerShell -Force -Scope CurrentUser -AllowClobber
+      }
+
+- task: PowerShell@2
+  displayName: 'Étape 2 : Résolution des URLs source/cible (environments.json)'
+  inputs:
+    targetType: 'inline'
+    script: |
+      $envs = Get-Content "$(Build.SourcesDirectory)\environments.json" -Raw | ConvertFrom-Json
+
+      $srcKey = "${{ parameters.sourceEnvironment }}"
+      $tgtKey = "${{ parameters.targetEnvironment }}"
+
+      if (-not $envs.$srcKey) { Write-Error "Environnement source '$srcKey' absent de environments.json"; exit 1 }
+      if (-not $envs.$tgtKey) { Write-Error "Environnement cible '$tgtKey' absent de environments.json"; exit 1 }
+
+      Write-Host "##vso[task.setvariable variable=sourceServerUrl]$($envs.$srcKey.ServerUrl)"
+      Write-Host "##vso[task.setvariable variable=targetServerUrl]$($envs.$tgtKey.ServerUrl)"
+
+      Write-Host "sourceServerUrl -> $($envs.$srcKey.ServerUrl)"
+      Write-Host "targetServerUrl -> $($envs.$tgtKey.ServerUrl)"
+
+- task: PowerShell@2
+  displayName: 'Étape 3 : Validation de connexion (source)'
+  inputs:
+    targetType: 'filePath'
+    filePath: '$(Build.SourcesDirectory)\Connect-OnPrem.ps1'
+    arguments: >
+      -AuthMode "$(authMode)"
+      -ServerUrl "$(sourceServerUrl)"
+      -Domain "$(domain)"
+      -ServiceAccountUser "$(serviceAccountUser)"
+      -ServiceAccountPassword (ConvertTo-SecureString $env:SVC_PASSWORD -AsPlainText -Force)
+  env:
+    SVC_PASSWORD: $(serviceAccountPassword)   # mapping explicite requis pour les variables secrètes
+
+- task: PowerShell@2
+  displayName: 'Étape 4 : Validation de connexion (cible)'
+  inputs:
+    targetType: 'filePath'
+    filePath: '$(Build.SourcesDirectory)\Connect-OnPrem.ps1'
+    arguments: >
+      -AuthMode "$(authMode)"
+      -ServerUrl "$(targetServerUrl)"
+      -Domain "$(domain)"
+      -ServiceAccountUser "$(serviceAccountUser)"
+      -ServiceAccountPassword (ConvertTo-SecureString $env:SVC_PASSWORD -AsPlainText -Force)
+  env:
+    SVC_PASSWORD: $(serviceAccountPassword)
+
+- task: PowerShell@2
+  displayName: 'Étape 5 : Export/Import de la solution'
+  inputs:
+    targetType: 'filePath'
+    filePath: '$(Build.SourcesDirectory)\Export-Import-Solutions-OnPrem.ps1'
+    arguments: >
+      -SolutionName "${{ parameters.solutionName }}"
+      -BuildDirectory "$(Agent.BuildDirectory)\solutions"
+      -AuthMode "$(authMode)"
+      -SourceServerUrl "$(sourceServerUrl)"
+      -TargetServerUrl "$(targetServerUrl)"
+      -Domain "$(domain)"
+      -ServiceAccountUser "$(serviceAccountUser)"
+      -ServiceAccountPassword (ConvertTo-SecureString $env:SVC_PASSWORD -AsPlainText -Force)
+      -SolutionType "${{ parameters.solutionType }}"
+      -EnableSmartRollback:$${{ parameters.enableSmartRollback }}
+      -BackupDirectory "$(Agent.BuildDirectory)\solutions\backup"
+      -RollbackCheckWorkflows @(("${{ parameters.rollbackCheckWorkflows }}" -split ',') | Where-Object { $_.Trim() -ne '' } | ForEach-Object { $_.Trim() })
+      -RollbackCheckPluginAssemblies @(("${{ parameters.rollbackCheckPluginAssemblies }}" -split ',') | Where-Object { $_.Trim() -ne '' } | ForEach-Object { $_.Trim() })
+  env:
+    SVC_PASSWORD: $(serviceAccountPassword)
+
+- task: PublishBuildArtifacts@1
+  displayName: 'Étape 6 : Publication du zip exporté (traçabilité)'
+  condition: succeededOrFailed()
+  inputs:
+    PathtoPublish: '$(Agent.BuildDirectory)\solutions'
+    ArtifactName: 'exported-solution-$(Build.BuildId)'
