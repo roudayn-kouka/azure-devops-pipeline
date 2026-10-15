@@ -31,7 +31,7 @@ Le pipeline exporte la solution depuis la source, sauvegarde la version install√
 
 ## Architecture
 
-![Architecture](docs/architecture.png)
+![Architecture](architecture.png)
 
 ---
 
